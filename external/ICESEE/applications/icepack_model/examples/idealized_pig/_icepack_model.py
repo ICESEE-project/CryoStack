@@ -222,7 +222,7 @@ def BasalMeltRate(icesee_kwargs, step, floating, Q, s, h, scenario='control', ex
         s, h = icesee_kwargs["s0"], icesee_kwargs["h0"]
         if s.function_space() != Q or h.function_space() != Q:
             raise ValueError("fixed_initial_depth reference geometry must use the current model space")
-        scenario = "control"
+        scenario = icesee_kwargs.get("basal_melt_fixed_profile", "control")
 
     # Draft depth (negative below sea level): z = s - h
     draft = firedrake.Function(Q)
@@ -311,9 +311,12 @@ def estimated_melt_forecast(analyzed_melt, floating, Q, options):
 
 def depth_law_melt(amplitude, floating, Q, surface, thickness, step, options):
     from ._melt_forcing import melt_scenario
-    nominal, _ = BasalMeltRate(options, step, floating, Q, surface, thickness,
+    nominal, nominal_max = BasalMeltRate(options, step, floating, Q, surface, thickness,
         scenario=melt_scenario(float(step) * float(options["dt"])), experiment=EXPERIMENT_WRONG)
-    return Function(Q).interpolate((float(amplitude) / 20.0) * nominal)
+    # This is a fresh function. Scaling its nodal values avoids compiling a
+    # separate UFL interpolation kernel for each member and amplitude.
+    nominal.dat.data[:] *= float(amplitude) / float(nominal_max)
+    return nominal
 
 
 def project_depth_law_melt(analyzed_melt, floating, Q, surface, thickness, step, options, *, advance_dt=0.0):
@@ -323,7 +326,8 @@ def project_depth_law_melt(analyzed_melt, floating, Q, surface, thickness, step,
     numerator = float(assemble(analyzed_melt * basis * dx))
     denominator = float(assemble(basis * basis * dx))
     amplitude = advance_melt_amplitude(numerator, denominator, advance_dt, options)
-    return depth_law_melt(amplitude, floating, Q, surface, thickness, step, options), amplitude
+    basis.dat.data[:] *= amplitude
+    return basis, amplitude
 
 
 def profile_path(data_path, name):
@@ -409,7 +413,11 @@ def initialize_model(**icesee_kwargs):
 
     # ---- Initial basal melt  ----
     k = 0 # time step (ICESEE uses 'k' as the time-stepping index)
-    basal_melt_field, melt_max0 = BasalMeltRate(dict(icesee_kwargs, h0=h0, s0=s0), step=k, floating=floating, Q=Q, s=s0, h=h0, scenario="control", experiment=EXPERIMENT_TRUE)
+    # Operational-style external observations have no synthetic truth
+    # scenario. Use the forecast-prior forcing for the initial model context.
+    initial_experiment = (EXPERIMENT_WRONG if icesee_kwargs.get("observation_data_file") is not None
+                          else EXPERIMENT_TRUE)
+    basal_melt_field, melt_max0 = BasalMeltRate(dict(icesee_kwargs, h0=h0, s0=s0), step=k, floating=floating, Q=Q, s=s0, h=h0, scenario="control", experiment=initial_experiment)
 
 
 

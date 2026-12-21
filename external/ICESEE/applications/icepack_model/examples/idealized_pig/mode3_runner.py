@@ -7,9 +7,9 @@
 # ==============================================================================
 """Native distributed assimilation for Idealized PIG.
 
-World rank zero generates truth and observations on COMM_SELF. Each model
+World rank zero prepares the reference mesh and optional synthetic inputs. Each model
 group initializes persistent Firedrake fields on its spatial communicator;
-initial thickness is unperturbed. Observation rows are mapped from serial
+initial thickness is shared unless a spatial prior is requested. Observation rows are mapped from serial
 geometry to distributed ownership before analysis.
 
 The supported observation-error modes are legacy_prior_anomalies and
@@ -89,6 +89,7 @@ from ICESEE.src.parallelization.distributed_native_runtime import (
 from ICESEE.src.parallelization.distributed_streaming_runtime import (
     run_native_store_streaming_analysis_cycle,
 )
+from ICESEE.src.parallelization.letkf_cycle import run_native_letkf_store_cycle
 from ICESEE.src.parallelization.parallel_mpi.model_capabilities import (
     validate_node_local_model_groups,
 )
@@ -193,15 +194,38 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     """Drive idealized_pig's full mode-3 DA cycle. Registered under ``"icepack"``."""
 
     icesee_kwargs = normalize_icesee_kwargs(icesee_kwargs)
-    from ._melt_forcing import configure_melt_experiment, resolve_stop_step, validate_reference_config, diagnostic_fork_info
+    world = MPI.COMM_WORLD
+    # A rank must not independently omit a collective analysis callback or
+    # fail configuration while its peers enter one. Check routing before the
+    # model, policy initialization, or any rank-dependent analysis branch.
+    from ._analysis_safeguards import validate_increment_routing
+    validate_increment_routing(world, icesee_kwargs)
+    from ._melt_forcing import (
+        configure_melt_experiment, resolve_stop_step, validate_reference_config, diagnostic_fork_info,
+        trend_settings, learned_melt_trend, update_melt_history, restore_melt_history,
+    )
+    icesee_kwargs.pop("_learned_melt_trend", None)
+    icesee_kwargs.pop("_analyzed_melt_amplitudes", None)
     configure_melt_experiment(icesee_kwargs)
     from ._thickness_analysis import CollocatedThicknessAnalysis, thickness_analysis_policy
     thickness_policy = thickness_analysis_policy(icesee_kwargs)
     normalize_execution_mode(icesee_kwargs, expected=3)
 
-    world = MPI.COMM_WORLD
     world_rank = int(world.Get_rank())
-    from ._reference_generation import validate_reference_only, finish_reference_generation, existing_references_match
+    from ICESEE.src.parallelization.letkf_runtime import collective_check, validate_letkf_config, letkf_identity
+    from ICESEE.src.parallelization.letkf_bindings import nodal_request
+    from types import SimpleNamespace
+    is_letkf = str(icesee_kwargs.get("filter_type", "EnKF")).upper() == "LETKF"
+    if is_letkf:
+        collective_check(SimpleNamespace(world=world), lambda: validate_letkf_config(icesee_kwargs))
+    from ._reference_generation import (validate_reference_only, finish_reference_generation,
+        existing_references_match, external_observation_path, validate_external_observation_artifact,
+        observation_file_sha256, require_consistent_observation_arrays, validate_external_active_plan)
+    external_observations = collective_check(SimpleNamespace(world=world),
+        lambda: external_observation_path(icesee_kwargs))
+    source_names = world.allgather(str(external_observations) if external_observations else None)
+    if any(name != source_names[0] for name in source_names):
+        raise ValueError('external observation source differs across ranks')
     reference_only = validate_reference_only(icesee_kwargs, world.Get_size())
 
     global_start_time = MPI.Wtime()
@@ -248,8 +272,8 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
         world.Barrier()
 
     reference_root = icesee_kwargs.get("reference_data_path") or _modelrun_datasets
-    _true_nurged = f"{reference_root}/true_nurged_states.h5"
-    _synthetic_obs = f"{reference_root}/synthetic_obs.h5"
+    _true_nurged = None if external_observations else f"{reference_root}/true_nurged_states.h5"
+    _synthetic_obs = str(external_observations) if external_observations else f"{reference_root}/synthetic_obs.h5"
     icesee_kwargs.update(
         {"true_nurged_file": _true_nurged, "synthetic_obs_file": _synthetic_obs}
     )
@@ -263,6 +287,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     nd = None
     reference_coords = None
     setup_error = None
+    observation_source_sha256 = None
     if world_rank == 0:
         try:
             # The single-rank reference model the truth is generated with is set
@@ -276,7 +301,10 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
                 icesee_kwargs["_observation_coordinates"] = reference_coords
             record_phase("truth_model_setup", MPI.Wtime() - _t)
 
-            if icesee_kwargs.get("reference_data_path"):
+            if external_observations:
+                observation_source_sha256 = observation_file_sha256(external_observations)
+                print(f"[ICESEE] external observations: {external_observations} sha256={observation_source_sha256}", flush=True)
+            elif icesee_kwargs.get("reference_data_path"):
                 validate_reference_config(icesee_kwargs)
                 if not existing_references_match(icesee_kwargs, nd, require_truth=True):
                     raise FileNotFoundError(f"Missing cached reference files in {reference_root}")
@@ -307,6 +335,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     setup_error = world.bcast(setup_error, root=0)
     if setup_error:
         raise RuntimeError(f"reference setup failed: {setup_error}")
+    observation_source_sha256 = world.bcast(observation_source_sha256, root=0)
 
     with traced_init("mode3 barrier (truth/observations ready)"):
         world.Barrier()
@@ -319,12 +348,29 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     nd = int(world.bcast(nd, root=0))
     icesee_kwargs["nd"] = nd
     reference_coords = world.bcast(reference_coords, root=0)
-
-    with h5py.File(_synthetic_obs, "r") as f:
-        hu_obs = f["hu_obs"][:]
-        error_R = f["R"][:]
-    icesee_kwargs["error_R"] = error_R
     icesee_kwargs["_observation_coordinates"] = reference_coords
+
+    # External input is validated against the configured schedule and shape
+    # before reading the potentially large state-by-event arrays.
+    if external_observations:
+        obs_t, ind_m, m_obs = collective_check(SimpleNamespace(world=world), lambda:
+            UtilsFunctions(icesee_kwargs).generate_observation_schedule(**icesee_kwargs))
+        icesee_kwargs.update({"obs_t": obs_t, "obs_index": ind_m,
+                              "number_obs_instants": m_obs, "m_obs": m_obs})
+
+    def _read_observations():
+        with h5py.File(_synthetic_obs, "r") as f:
+            if external_observations:
+                validate_external_observation_artifact(f, icesee_kwargs, nd, ind_m)
+            return f["hu_obs"][:], f["R"][:]
+    if external_observations:
+        hu_obs, error_R = collective_check(SimpleNamespace(world=world), _read_observations)
+        arrays_sha256 = require_consistent_observation_arrays(world, hu_obs, error_R)
+        if world_rank == 0:
+            print(f"[ICESEE] external observation arrays sha256={arrays_sha256}", flush=True)
+    else:
+        hu_obs, error_R = _read_observations()
+    icesee_kwargs["error_R"] = error_R
 
     with traced_init("topology communicator creation",
                      model_nprocs=icesee_kwargs["model_nprocs"]):
@@ -350,12 +396,13 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
         )
     adapter = IDEALIZED_PIG_NATIVE_ADAPTER
 
-    obs_t, ind_m, m_obs = UtilsFunctions(icesee_kwargs).generate_observation_schedule(
-        **icesee_kwargs
-    )
-    icesee_kwargs.update(
-        {"obs_t": obs_t, "obs_index": ind_m, "number_obs_instants": m_obs, "m_obs": m_obs}
-    )
+    if not external_observations:
+        obs_t, ind_m, m_obs = UtilsFunctions(icesee_kwargs).generate_observation_schedule(
+            **icesee_kwargs
+        )
+        icesee_kwargs.update(
+            {"obs_t": obs_t, "obs_index": ind_m, "number_obs_instants": m_obs, "m_obs": m_obs}
+        )
 
     if "observation_times" in icesee_kwargs or "observation_time_windows" in icesee_kwargs:
         observation_max_time = float(obs_t[-1]) if m_obs else 0.0
@@ -363,10 +410,41 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
         observation_max_time = float(icesee_kwargs["obs_max_time"])
 
     from ICESEE.src.utils.observation_coverage import active_plan, validate_artifact, configuration_identity
-    with h5py.File(_synthetic_obs, "r") as handle:
-        validate_artifact(handle, icesee_kwargs, ind_m)
+    def _validate_observations():
+        with h5py.File(_synthetic_obs, "r") as handle:
+            if external_observations:
+                validate_external_observation_artifact(handle, icesee_kwargs, nd, ind_m)
+            else:
+                validate_artifact(handle, icesee_kwargs, ind_m)
+    if external_observations:
+        collective_check(SimpleNamespace(world=world), _validate_observations)
+        # The loaded observations must correspond to the pinned input; reject
+        # replacement during setup rather than silently associating another
+        # data set with the checkpoint identity.
+        recheck_error = None
+        if world_rank == 0:
+            try:
+                if observation_file_sha256(external_observations) != observation_source_sha256:
+                    raise ValueError('external observations changed during setup')
+            except Exception as exc:
+                recheck_error = f'{type(exc).__name__}: {exc}'
+        recheck_error = world.bcast(recheck_error, root=0)
+        if recheck_error:
+            raise ValueError(recheck_error)
+    else:
+        _validate_observations()
     obs_indices = np.asarray(UtilsFunctions(icesee_kwargs).JObs_indices(nd), dtype=np.int64)
-    observation_plan = active_plan(obs_indices, hu_obs, icesee_kwargs, coordinates=reference_coords)
+    def _active_observations():
+        plan = active_plan(obs_indices, hu_obs, icesee_kwargs, coordinates=reference_coords)
+        if external_observations:
+            validate_external_active_plan(plan, icesee_kwargs)
+        return plan
+    observation_plan = (collective_check(SimpleNamespace(world=world), _active_observations)
+                        if external_observations else _active_observations())
+    if external_observations and world_rank == 0:
+        active_events = sum(bool(len(rows)) for rows in observation_plan.columns)
+        active_rows = sum(len(rows) for rows in observation_plan.columns)
+        print(f"[ICESEE] external observations: active_events={active_events} active_rows_total={active_rows}", flush=True)
     active_indices = np.asarray(ind_m)[observation_plan.active_columns]
     fork = None
     fork_error = None
@@ -381,6 +459,10 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     if fork:
         icesee_kwargs["process_noise_start_step"] = fork["next_step"]
     run_id = str(icesee_kwargs.get("run_id", _DEFAULT_RUN_ID)) + ":time-grid-v2:native-controls-v1:" + canonical_noise_identity(icesee_kwargs)
+    if observation_source_sha256 is not None:
+        run_id += ":external-observations-sha256:" + observation_source_sha256
+    if is_letkf:
+        run_id += ":LETKF:" + letkf_identity(icesee_kwargs)
     from ICESEE.src.parallelization.forecast_recovery import ForecastRecoveryPolicy
     recovery_policy = ForecastRecoveryPolicy.from_options(icesee_kwargs)
     if recovery_policy is not None:
@@ -413,6 +495,19 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
         plan = ResumePlan(True, Path(fork["path"]), fork["completed_step"], fork["next_step"], 0,
                           notes=("diagnostic fork; new scientific policies start from the recorded parent state",))
     checkpoints.report_plan(plan)
+
+    trend = trend_settings(icesee_kwargs)
+    melt_history = []
+    if trend:
+        if plan.checkpoint_path is not None:
+            import json
+            def read_trend():
+                manifest = json.loads((plan.checkpoint_path / "manifest.json").read_text())
+                times = [icesee_kwargs["t"][step + 1] for step in checkpoints.analysis_steps
+                         if step <= plan.completed_step]
+                return restore_melt_history(manifest["metadata"], times, icesee_kwargs)
+            melt_history = checkpoints._on_root(read_trend)
+        icesee_kwargs["_learned_melt_trend"] = learned_melt_trend(melt_history, trend)
 
     ensemble_init_time = 0.0
     restart_restore_time = 0.0
@@ -470,7 +565,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
             row_maps={block.name: reference_to_layout for block in pool.layout.blocks},
         )
     # Apply the same configured forecast noise as modes 1/2, at the native
-    # model boundary. Initial thickness remains unperturbed. Noise is keyed
+    # model boundary. Forecast noise is keyed
     # in serial reference numbering, then scattered to physical owned rows.
     canonical_rows = np.concatenate([
         block.global_offset + owned_reference_nodes for block in pool.layout.blocks
@@ -482,7 +577,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     )
     if world_rank == 0:
         print("[ICESEE] Native forecast noise: canonical configured schedule; "
-              "initial fields unchanged; bounded leader compatibility workspace",flush=True)
+              "bounded leader compatibility workspace",flush=True)
     del reference_coords
     obs_positions, obs_local_indices = pool.route_observation_ids(
         translate_observation_ids(obs_indices, reference_to_layout),
@@ -512,7 +607,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     # 0 (see module docstring for the checkpoint directory layout). A
     # resumed run keeps the one its original run wrote. ---
     # Checkpoint write counters for the performance summary; bytes are the
-    # owned state arrays handed to the checkpoint writer.
+    # owned state rows handed to the checkpoint writer.
     checkpoint_io = {"bytes_written": 0.0, "write_time_s": 0.0, "writes": 0}
     register_io_provider("checkpoint", lambda: checkpoint_io)
 
@@ -521,6 +616,11 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
         if isinstance(members, dict):
             checkpoint_io["bytes_written"] += sum(
                 getattr(array, "nbytes", 0) for array in members.values()
+            )
+        elif hasattr(snapshot, "read_rows"):
+            checkpoint_io["bytes_written"] += (
+                snapshot.layout.owned_size * len(snapshot.member_ids)
+                * np.dtype(snapshot.dtype).itemsize
             )
         checkpoint_io["write_time_s"] += seconds
         checkpoint_io["writes"] += 1
@@ -534,11 +634,20 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
     )
 
     init_file_time = 0.0
+    store_only = bool(icesee_kwargs.get("use_store_streaming_analysis"))
+    if store_only and not hasattr(pool, "checkpoint_row_source"):
+        raise ValueError(
+            "store-streaming analysis requires a streaming native member pool"
+        )
     if fork and not resume:
-        checkpoints.commit_step(plan.completed_step, pool.snapshot_owned(), did_analysis=False,
+        checkpoints.commit_step(plan.completed_step,
+                                pool.checkpoint_row_source() if store_only else pool.snapshot_owned(),
+                                did_analysis=False,
                                 analyses_completed=0, extra={"diagnostic_parent": fork})
     if not plan.resumed:
-        _initial_snapshot = pool.snapshot_owned()
+        _initial_snapshot = (
+            pool.checkpoint_row_source() if store_only else pool.snapshot_owned()
+        )
         _t = MPI.Wtime()
         checkpoints.write_initial(
             _initial_snapshot, extra={
@@ -563,16 +672,18 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
             do_analysis = (bool(icesee_kwargs.get("analysis_enabled", True)) and event_due
                            and observation_plan.columns[km].size > 0)
             icesee_kwargs["_analysis_event_active"] = bool(do_analysis)
+            if trend and do_analysis:
+                icesee_kwargs["_analyzed_melt_amplitudes"] = {}
             batches = []
             if do_analysis:
                 _, local_keep, active_positions = observation_plan.local_selection(km, obs_positions)
                 active_rows = observation_plan.columns[km]
                 d = np.asarray(hu_obs[active_rows, km], dtype=np.float64)[active_positions]
                 member_errors = None
-                if error_mode == "stochastic_r":
+                sigma = None
+                if is_letkf or error_mode == "stochastic_r":
                     sigma = active_observation_std(icesee_kwargs, km, active_rows)
-                    if not np.all(np.isfinite(sigma)) or np.any(sigma <= 0):
-                        raise ValueError("stochastic_R requires finite positive active observation std")
+                if error_mode == "stochastic_r" and not is_letkf:
                     obs_seed = base_seed + 1000003 * (km + 1)
                     rng = np.random.default_rng(obs_seed)
                     eta = rng.standard_normal((active_rows.size, Nens)) * sigma[:, None]
@@ -587,7 +698,7 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
                         values=d,
                         member_errors=member_errors,
                         observation_variances=(sigma[active_positions] ** 2
-                                               if error_mode == "stochastic_r" else None),
+                                               if error_mode == "stochastic_r" and not is_letkf else None),
                     )
                 )
 
@@ -596,6 +707,8 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
                 diagnostic = prepare_analysis_diagnostics(
                     pool.layout, Nens, topology, truth_file=_true_nurged,
                     reference_rows=canonical_rows, column=k+1,
+                    identity_observations=((obs_local_indices[local_keep], d, sigma[active_positions])
+                                           if sigma is not None else None),
                     field_lower_bounds={'h':float(icesee_kwargs['hThresh'])})
 
             # Report individual step wall times when verbose output is enabled.
@@ -614,14 +727,33 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
             if icesee_kwargs.get("pig_analysis_increment_policy", "unchanged") != "unchanged":
                 from ._analysis_safeguards import constrain_analysis_increment
                 diagnostic_options["analysis_ensemble_controls"] = constrain_analysis_increment
+            requests = []
+            if is_letkf and do_analysis:
+                requests = [nodal_request(
+                    pool.layout, owned_coords, obs_local_indices[local_keep], d, sigma[active_positions],
+                    global_nodes=global_nodes, owned_node_start=owned_start,
+                    radius=icesee_kwargs["localization_radius"])]
+            if is_letkf:
+                if store_only and diagnostic_options:
+                    raise NotImplementedError(
+                        "store-backed LETKF does not support the requested PIG analysis diagnostics or ensemble controls")
+                if not store_only:
+                    diagnostic_options["letkf_requests"] = requests
+            elif store_only:
+                diagnostic_options["return_snapshot"] = False
             try:
-                result = cycle_fn(
-                    pool, adapter, k, batches,
-                    number_of_batches=(1 if do_analysis else 0),
-                    topology=topology, icesee_kwargs=icesee_kwargs,
-                    error_mode=error_mode, analysis_row_controls=row_controls,
-                    **diagnostic_options,
-                )
+                if store_only and is_letkf:
+                    result = run_native_letkf_store_cycle(
+                        pool, adapter, k, requests, topology=topology,
+                        icesee_kwargs=icesee_kwargs, analysis_row_controls=row_controls)
+                else:
+                    result = cycle_fn(
+                        pool, adapter, k, batches,
+                        number_of_batches=(1 if do_analysis else 0),
+                        topology=topology, icesee_kwargs=icesee_kwargs,
+                        error_mode=error_mode, analysis_row_controls=row_controls,
+                        **diagnostic_options,
+                    )
             except RuntimeError as exc:
                 if diagnostic is not None and str(exc).startswith(('native analysis finalization failed:', 'native analysis increment control failed:')):
                     rejected = diagnostic.finish()
@@ -632,6 +764,18 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
                         model_time=float(icesee_kwargs['t'][k+1]))
                 raise
             _step_wall = MPI.Wtime() - _t
+            if trend and do_analysis:
+                melt_history = update_melt_history(
+                    world, icesee_kwargs.pop("_analyzed_melt_amplitudes"),
+                    icesee_kwargs["t"][k+1], melt_history, icesee_kwargs)
+                slope = learned_melt_trend(melt_history, trend)
+                icesee_kwargs["_learned_melt_trend"] = slope
+                if world_rank == 0:
+                    print(f"[ICESEE] analyzed melt time={melt_history[-1][0]:g} "
+                          f"amplitude={melt_history[-1][1]:.6g} next_drift={slope:.6g}", flush=True)
+                if diagnostic is not None:
+                    result.diagnostics["melt_amplitude"] = melt_history[-1][1]
+                    result.diagnostics["next_melt_trend"] = slope
             if diagnostic is not None:
                 publish_analysis_diagnostics(
                     os.path.join(_modelrun_datasets, "_analysis_diagnostics"), result.diagnostics,
@@ -657,21 +801,23 @@ def run_icepack_execution_mode_3(**icesee_kwargs):
             # The native cycle refreshes result.local_analysis after finalization; it is
             # exactly the pool's live state. Retention prunes older rolling
             # checkpoints only after this one has committed.
+            checkpoint_state = pool.checkpoint_row_source() if store_only else result.local_analysis
             _t = MPI.Wtime()
             _written = checkpoints.commit_step(
                 k,
-                result.local_analysis,
+                checkpoint_state,
                 did_analysis=do_analysis,
                 analyses_completed=analyses_completed,
                 extra={"observation_rows": result.observation_rows, "error_mode": error_mode,
                        "gain_formulation": icesee_kwargs.get("enkf_gain_formulation", "sampled_factor"),
                        "pig_thickness_analysis": thickness_policy,
-                       "diagnostic_parent": fork},
+                       "diagnostic_parent": fork,
+                       **({"melt_amplitude_history": melt_history} if trend else {})},
             )
             if _written is not None:
                 _checkpoint_s = MPI.Wtime() - _t
                 time_forecast_file_writing += _checkpoint_s
-                _record_checkpoint(result.local_analysis, _checkpoint_s)
+                _record_checkpoint(checkpoint_state, _checkpoint_s)
 
             if segment.enabled and segment.after_commit(k + 1 - plan.start_step):
                 stop_step = k + 1

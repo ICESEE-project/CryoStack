@@ -61,6 +61,7 @@ bounded-memory rounds; the large-state benchmark measures exactly how much.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable, Mapping
 
 import numpy as np
@@ -73,7 +74,7 @@ from .distributed_analysis import (
     resolve_gain_formulation,
     collapsed_spread_message,
 )
-from .distributed_checkpoint import save_distributed_checkpoint
+from .distributed_checkpoint import StoredMemberRowSource, save_distributed_checkpoint
 from .distributed_fields import DistributedFieldRegistry
 from .distributed_member_store import InactiveMemberStore, MemoryInactiveMemberStore
 from .distributed_native_cycle import (
@@ -127,6 +128,105 @@ def extract_rows_from_packed(
             f"{preview}{suffix}"
         )
     return np.ascontiguousarray(result)
+
+
+def extract_rows_from_store(
+    layout: DistributedStateLayout | DistributedBlockStateLayout,
+    store: InactiveMemberStore,
+    member_id: int,
+    global_rows: np.ndarray,
+    *,
+    row_chunk_size: int = 4096,
+) -> np.ndarray:
+    """Evaluate identity observations through bounded, owner-local store reads.
+
+    Requested rows retain their original order and duplicates. Sparse rows in
+    the same storage chunk share one read, avoiding one HDF5 call per point.
+    """
+
+    rows = np.asarray(global_rows, dtype=np.int64).ravel()
+    if row_chunk_size <= 0:
+        raise ValueError("row_chunk_size must be positive")
+    if rows.size and (rows.min() < 0 or rows.max() >= layout.global_size):
+        raise ValueError("global observation rows leave the distributed state")
+    local_rows = np.empty(rows.size, dtype=np.int64)
+    matched = np.zeros(rows.size, dtype=bool)
+    if isinstance(layout, DistributedStateLayout):
+        selected = (rows >= layout.owned_start) & (rows < layout.owned_stop)
+        local_rows[selected] = rows[selected] - layout.owned_start
+        matched |= selected
+    else:
+        for _name, local, (start, stop) in layout.iter_owned_global_intervals():
+            selected = (rows >= start) & (rows < stop)
+            local_rows[selected] = local.start + rows[selected] - start
+            matched |= selected
+    if not np.all(matched):
+        missing = rows[~matched]
+        preview = ", ".join(str(int(row)) for row in missing[:5])
+        suffix = "..." if missing.size > 5 else ""
+        raise ValueError(
+            "observation rows are not owned by this spatial rank: "
+            f"{preview}{suffix}"
+        )
+    result = np.empty(rows.size, dtype=np.float64)
+    for chunk in np.unique(local_rows // row_chunk_size):
+        start = int(chunk) * row_chunk_size
+        stop = min(layout.owned_size, start + row_chunk_size)
+        values = np.asarray(store.get_rows(member_id, slice(start, stop)))
+        if values.shape != (stop - start,):
+            raise ValueError("member store returned an invalid observation row chunk")
+        selected = (local_rows >= start) & (local_rows < stop)
+        result[selected] = values[local_rows[selected] - start]
+    return result
+
+
+def selected_ensemble_rows_from_store(
+    store: InactiveMemberStore, member_ids: tuple[int, ...],
+    selected_rows: np.ndarray, owned_size: int,
+) -> dict[int, np.ndarray]:
+    """Read sparse selected rows as coalesced owner-local HDF5 hyperslabs."""
+    rows = np.asarray(selected_rows, dtype=np.int64).ravel()
+    if rows.size and (rows.min() < 0 or rows.max() >= owned_size or
+                      np.unique(rows).size != rows.size):
+        raise ValueError("selected state rows must be distinct owned rows")
+    result = {member: np.empty(rows.size, dtype=np.float64) for member in member_ids}
+    if not rows.size or not member_ids:
+        return result
+    order = np.argsort(rows, kind="stable")
+    sorted_rows = rows[order]
+    cuts = np.concatenate(([0], np.flatnonzero(np.diff(sorted_rows) != 1) + 1, [len(rows)]))
+    for start, stop in zip(cuts[:-1], cuts[1:]):
+        slab = slice(int(sorted_rows[start]), int(sorted_rows[stop - 1]) + 1)
+        block = np.asarray(store.get_ensemble_rows(member_ids, slab))
+        if block.shape != (stop - start, len(member_ids)) or not np.isfinite(block).all():
+            raise ValueError("member store returned invalid selected forecast rows")
+        for column, member in enumerate(member_ids):
+            result[member][order[start:stop]] = block[:, column]
+    return result
+
+
+def put_selected_ensemble_rows_to_store(
+    store: InactiveMemberStore, member_ids: tuple[int, ...],
+    selected_rows: np.ndarray, analysis: np.ndarray, owned_size: int,
+    number_of_members: int,
+) -> None:
+    """Write only this slot's columns to a separate analysis store."""
+    rows = np.asarray(selected_rows, dtype=np.int64).ravel()
+    matrix = np.asarray(analysis, dtype=np.float64)
+    if matrix.shape != (rows.size, number_of_members) or not np.isfinite(matrix).all():
+        raise ValueError("LETKF produced invalid analyzed state rows")
+    if rows.size and (rows.min() < 0 or rows.max() >= owned_size or
+                      np.unique(rows).size != rows.size):
+        raise ValueError("analyzed rows must be distinct owned rows")
+    if not rows.size or not member_ids:
+        return
+    order = np.argsort(rows, kind="stable")
+    sorted_rows = rows[order]
+    cuts = np.concatenate(([0], np.flatnonzero(np.diff(sorted_rows) != 1) + 1, [len(rows)]))
+    for start, stop in zip(cuts[:-1], cuts[1:]):
+        slab = slice(int(sorted_rows[start]), int(sorted_rows[stop - 1]) + 1)
+        block = matrix[order[start:stop]][:, member_ids]
+        store.put_ensemble_rows(member_ids, slab, block)
 
 
 def partition_owned_rows_from_layout(
@@ -258,6 +358,26 @@ class StreamingNativeDistributedMemberPool:
             packed = self._packed_state_for(member_id)
             members[member_id] = np.asarray(packed, dtype=dtype) if dtype else packed
         return LocalMemberEnsemble(self._layout, members)
+
+    def checkpoint_row_source(self, *, row_chunk_size: int = 4096) -> StoredMemberRowSource:
+        """Expose committed pool state without copying every owned member."""
+
+        self._deactivate()
+        return StoredMemberRowSource(
+            self._layout, self._member_ids, self._store,
+            np.dtype(np.float64), int(row_chunk_size),
+        )
+
+    def replace_store_after_analysis(self, analyzed_store: InactiveMemberStore) -> None:
+        """Publish analyzed working rows and discard the immutable forecast copy."""
+        self._deactivate()
+        previous = self._store
+        self._store = analyzed_store
+        if hasattr(previous, "close") and hasattr(previous, "file_paths"):
+            paths = tuple(previous.file_paths())
+            previous.close()
+            for path in paths:
+                os.unlink(path)
 
     def restore_owned(self, local_ensemble: LocalMemberEnsemble) -> None:
         if _layout_signature(local_ensemble.layout) != self._layout_signature:
@@ -408,9 +528,26 @@ class StreamingNativeDistributedMemberPool:
     ) -> dict[int, np.ndarray]:
         rows = np.asarray(observation_rows, dtype=np.int64).ravel()
         observed: dict[int, np.ndarray] = {}
+        self._deactivate()
+        store_observer = getattr(adapter, "observe_stored_member_rows", None)
+        if (str(icesee_kwargs.get("filter_type", "EnKF")).upper() == "LETKF"
+                and not callable(store_observer) and not getattr(
+                    adapter, "store_identity_observation", False)):
+            raise NotImplementedError(
+                "store-backed observations require an explicit identity "
+                "capability or a bounded observe_stored_member_rows callback"
+            )
+        chunk_rows = int(self._icesee_kwargs.get("observation_store_row_chunk_size", 4096))
         for member_id in self._member_ids:
-            packed = self._packed_state_for(member_id)
-            values = extract_rows_from_packed(self._layout, packed, rows)
+            if callable(store_observer):
+                values = np.asarray(store_observer(
+                    member_id, rows, layout=self._layout, store=self._store,
+                    topology=topology, icesee_kwargs=icesee_kwargs))
+            else:
+                values = extract_rows_from_store(
+                    self._layout, self._store, member_id, rows,
+                    row_chunk_size=chunk_rows,
+                )
             if values.size != rows.size:
                 raise ValueError(
                     "native observation callback must return one value per "
@@ -565,6 +702,7 @@ def run_native_store_streaming_analysis_cycle(
     energy_fraction: float = 0.999,
     checkpoint_request: NativeCheckpointRequest | None = None,
     analysis_row_controls=None,
+    return_snapshot: bool = True,
     observation_row_analysis=None,
 ) -> NativeCycleResult:
     """Advance and analyze a streaming native member pool.
@@ -573,8 +711,9 @@ def run_native_store_streaming_analysis_cycle(
     bounded row transforms, then finalizes each member through the adapter.
     Persistent pools use run_native_global_analysis_cycle instead.
 
-    The returned snapshot and optional checkpoint still materialize owned arrays
-    for this rank's scheduled members; checkpoint assembly is not row-streamed."""
+    Set ``return_snapshot=False`` when callers consume the member store
+    directly. This avoids materializing every owned member after finalization.
+    Optional checkpoints are always written by bounded row reads."""
 
     timestep = int(timestep)
     if timestep < 0:
@@ -696,7 +835,7 @@ def run_native_store_streaming_analysis_cycle(
     _collective_native_call(topology, lambda: pool.finalize_all_from_store(
         adapter, timestep, topology=topology, icesee_kwargs=icesee_kwargs), "analysis finalization")
 
-    local_analysis = pool.snapshot_owned()
+    local_analysis = pool.snapshot_owned() if return_snapshot else None
 
     checkpoint = None
     if checkpoint_request is not None:
@@ -710,7 +849,7 @@ def run_native_store_streaming_analysis_cycle(
         checkpoint = save_distributed_checkpoint(
             checkpoint_request.root,
             timestep,
-            pool.snapshot_owned(),
+            pool.checkpoint_row_source(row_chunk_size=state_row_chunk_size),
             topology,
             run_id=checkpoint_request.run_id,
             metadata=metadata,
