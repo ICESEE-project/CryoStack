@@ -7,8 +7,106 @@
 # ==============================================================================
 """Whole-member Mode-3 execution for the ISMIP_Choi application.
 
-Python ranks reuse MATLAB servers across scheduled members. ISSM controls its
-internal FEM parallelism; Python state remains complete-member storage.
+Why this is a round-robin, ``P_e``-bounded design, not the strict mode-3
+memory invariant
+------------------------------------------------------------------------
+``ISMIP_CHOI_NATIVE_ADAPTER`` (``_issm_native.py``) is a
+``WholeMemberNativeAdapter``: ISSM's Python/MATLAB boundary only ever
+exchanges a complete ensemble member (see that module's docstring for the
+full investigation trail -- ``run_model.m``'s internal MATLAB/PETSc solve
+gathers to a single complete-member HDF5 write inside ISSM's own compiled
+core, invisible to and unmodifiable from ICESEE). A whole-member adapter
+therefore cannot satisfy mode-3's strict "no rank holds a complete member"
+invariant regardless of how it is scheduled.
+
+What this runner adds beyond simply registering the whole-member adapter
+one-member-per-rank (which is all modes 0-2 already do) is genuine
+**round-robin ensemble scheduling**: with ``P_e`` mode-3 ensemble groups
+(one ICESEE rank each, ``spatial_ranks=1`` since ISSM exposes no
+ICESEE-visible spatial decomposition -- ``model_nprocs`` is entirely
+internal to one MATLAB ``run_model`` command) and ``Nens`` members,
+``members_for_ensemble_slot`` (``src/parallelization/distributed_runtime.py``)
+assigns each rank ``ceil(Nens / P_e)`` members instead of modes 0-2's
+mandatory one rank per member. Concurrently resident complete members are
+therefore bounded by ``P_e`` (a configurable, typically HPC-node-scale
+number), not ``Nens`` (which may be much larger for a well-sampled
+ensemble). Each rank reuses one persistent ``MatlabServer`` subprocess
+across all of its round-robin-assigned members: ``initialize_ensemble``,
+``forecast_step_single``, and ``run_model_inverse`` (``_issm_enkf.py``) are
+already parameterized by an explicit ``ens_id``/``member_id`` argument, not
+implicitly bound to MPI rank, and contain no collective MPI operation --
+confirmed safe to invoke repeatedly per rank for different members with no
+additional synchronization. This is real, additional parallel+memory
+scalability over modes 0-2 for a model whose native boundary cannot expose
+finer-grained ownership -- honestly bounded by ``P_e``, not claiming mode-3's
+full scalability. Per ``docs/execution-mode-3-design.md``: "Adapters that
+cannot expose distributed state remain supported by modes 0--2, but cannot
+claim mode-3 scalability" -- this runner does not claim that stronger
+invariant; ``execution_mode: 3`` selection for ISSM claims only the
+``P_e``-bounded property documented here.
+
+Collective-barrier safety -- the one real hazard investigated and avoided
+---------------------------------------------------------------------------
+``_issm_model.initialize_model`` embeds two *collective*
+``MPI.COMM_WORLD.Barrier()`` calls (inside ``setup_reference_data`` and
+``setup_ensemble_data``, both in
+``issm_utils/matlab2python/mat2py_utils.py``): every rank must call them the
+same number of times, in lockstep, or the run deadlocks.  This runner calls
+``initialize_model`` **exactly once per rank** (for that rank's first/primary
+round-robin member, ``ens_id = ensemble_slot``) during setup -- mirroring
+modes 0-2's existing exactly-once-per-rank call pattern precisely, just with
+``ens_id = ensemble_slot`` instead of ``ens_id = rank_world``. That single
+collective call bootstraps *all* ``Nens`` members' ``./Models/ens_id_N``
+directories and ``icesee_kwargs_N.mat`` files (``setup_ensemble_data`` loops
+``for ens in range(Nens)`` internally, on rank 0 only, once). Every
+subsequent per-member call this runner makes
+(``ISMIP_CHOI_NATIVE_ADAPTER.initialize_native_member`` /
+``forecast_native_member`` / ``inverse_native_member``, for both a rank's
+primary and any additional round-robin members) goes through
+``_issm_native.py``'s existing, unmodified callbacks, which call only
+``initialize_ensemble`` / ``forecast_step_single`` / ``run_model_inverse`` --
+none of which touch ``setup_reference_data``/``setup_ensemble_data`` or any
+other collective operation. No new ISSM-side helper was needed; the existing
+adapter callbacks are already round-robin-safe as written.
+
+Setup-phase reuse and divergence from icepack's runner
+--------------------------------------------------------
+Unlike idealized_pig (whose ``nd`` is a genuine per-rank Firedrake mesh
+partition size when computed on ``MPI.COMM_WORLD``), ISSM never partitions
+state across ICESEE ranks at all -- every member's global vertex count is
+identical regardless of which/how many ICESEE ranks call
+``initialize_model``. No ``COMM_SELF`` reference-context rebuild is needed
+here for that reason.
+
+Unlike idealized_pig's lightweight, purely-Python/Firedrake true/nurged
+generation, ISSM's ``generate_true_state``/``generate_nurged_state``
+(``_issm_enkf.py``) run a real, complete MATLAB transient simulation through
+a live ``MatlabServer`` and are therefore not something a lightweight
+per-call reference context can replicate. This runner instead follows modes
+0-2's own pattern exactly: only the real MPI world root (whose ensemble slot
+is always 0 when ``spatial_ranks=1``, so its own persistent server already
+has ``ens_id=0``) calls them, reusing its own already-built server --
+``src/EnKF/_generate_true_wrong_state.py`` itself always forces
+``ens_id=rank_world=0`` internally, so this requires no extra parameterization.
+
+``run_da_issm.py`` dispatches mode 3 before the legacy pre-dispatch MATLAB
+server and model setup. This runner owns and shuts down its one server per
+active ensemble slot. Modes 0-2 retain their existing setup path.
+
+Output writing
+----------------
+Like idealized_pig, this runner uses the mode-3-native, rank-sharded,
+no-gather checkpoint primitive (``save_distributed_checkpoint`` /
+``load_distributed_checkpoint``) instead of modes 0-2's single
+``icesee_ensemble_data.h5`` schema. Directory layout under
+``<data_path>/_mode3_state_history/``:
+
+- ``initial_condition/step_00000000/`` -- the native pool's initial
+  (pre-forecast) ensemble, written once before the timestep loop.
+- ``steps/step_<k:08d>/`` for ``k`` in ``[0, nt)`` -- the analyzed (or, on
+  non-observed/non-inverted steps, forecast-only) ensemble after native
+  cycle ``k``.
+
 Managed continuation commits full MATLAB backend snapshots before their vector
 checkpoints and restores them without regenerating ensemble initial conditions.
 """
@@ -33,6 +131,9 @@ from ICESEE.applications.issm_model.examples.ISMIP_Choi._issm_model import (
 )
 from ICESEE.applications.issm_model.examples.ISMIP_Choi._issm_native import (
     ISMIP_CHOI_NATIVE_ADAPTER,
+)
+from ICESEE.applications.issm_model.examples.ISMIP_Choi.generate_bed_kringing import (
+    generate_bed_kriging,
 )
 from ICESEE.applications.issm_model.issm_utils.matlab2python.mat2py_utils import (
     MatlabServer,
@@ -73,6 +174,125 @@ from ICESEE.src.utils.utils import UtilsFunctions
 
 _SUPPORTED_ERROR_MODES = {"legacy_prior_anomalies", "stochastic_r"}
 _DEFAULT_RUN_ID = "issm-ismip-choi-mode3"
+
+
+def _apply_issm_letkf_controls(*, analysis_vec, forecast_vec, global_rows,
+                               icesee_kwargs):
+    """Apply shared increment policy and rebuild a valid nodal ISSM geometry."""
+    from ICESEE.src.parallelization._mpi_analysis_functions import (
+        apply_analysis_controls_local,
+    )
+
+    fields = list(icesee_kwargs["vec_inputs"])
+    if fields != ["Thickness", "Surface", "Vx", "Vy", "bed", "coefficient"]:
+        raise NotImplementedError("ISSM LETKF geometry controls require six native nodal fields")
+    controlled = apply_analysis_controls_local(
+        analysis_vec=analysis_vec, forecast_vec=forecast_vec,
+        global_rows=global_rows, icesee_kwargs=icesee_kwargs,
+    )
+    rows = np.asarray(global_rows, dtype=np.int64)
+    nodes = int(icesee_kwargs["nd"]) // len(fields)
+    node_ids = np.unique(rows % nodes)
+    block_ids = rows // nodes
+    positions = []
+    for block in range(len(fields)):
+        indexes = np.flatnonzero(block_ids == block)
+        indexes = indexes[np.argsort(rows[indexes] % nodes)]
+        if not np.array_equal(rows[indexes] % nodes, node_ids):
+            raise ValueError("ISSM LETKF controls require all fields for each target node")
+        positions.append(indexes)
+
+    h = np.maximum(controlled[positions[0]], 1.0)
+    bed = controlled[positions[4]]
+    coefficient = np.clip(
+        controlled[positions[5]],
+        float(icesee_kwargs.get("min_friction", 1900)),
+        float(icesee_kwargs.get("max_friction", 4200)),
+    )
+    vx = controlled[positions[2]]
+    vy = controlled[positions[3]]
+    speed = np.hypot(vx, vy)
+    max_speed = float(icesee_kwargs.get("max_analysis_speed", 5000.0))
+    if not np.isfinite(max_speed) or max_speed <= 0:
+        raise ValueError("max_analysis_speed must be positive and finite")
+    velocity_scale = np.minimum(1.0, max_speed / np.maximum(speed, 1.0))
+    di = float(icesee_kwargs.get("rho_ice", 917.0)) / float(
+        icesee_kwargs.get("rho_water", 1028.0)
+    )
+    if not 0.0 < di < 1.0:
+        raise ValueError("ISSM density ratio must be between zero and one")
+    grounded = h + bed / di >= 0.0
+    surface = np.where(grounded, bed + h, (1.0 - di) * h)
+
+    controlled[positions[0]] = h
+    controlled[positions[1]] = surface
+    controlled[positions[2]] = vx * velocity_scale
+    controlled[positions[3]] = vy * velocity_scale
+    controlled[positions[5]] = coefficient
+    if not np.isfinite(controlled).all():
+        raise FloatingPointError("ISSM LETKF controls produced nonfinite fields")
+    return controlled
+
+
+def _generate_references_and_bed_prior(icesee_kwargs: dict) -> dict:
+    """Make the short ISSM bed prior after its real truth solve.
+
+    The historical ISMIP_Choi setup reads this file during both nurged-state
+    generation and member initialization, so it cannot be generated after the
+    combined true/nurged helper returns. Keep the two calls opt-in.
+    """
+    if not icesee_kwargs.get("generate_bed_kriging", False):
+        return generate_true_wrong_state(**icesee_kwargs)
+    if not icesee_kwargs.get("generate_true_state", False):
+        raise ValueError("generate_bed_kriging requires a fresh true-state solve")
+
+    want_nurged = bool(icesee_kwargs.get("generate_nurged_state", False))
+    truth_kwargs = dict(icesee_kwargs, generate_nurged_state=False)
+    icesee_kwargs = generate_true_wrong_state(**truth_kwargs)
+
+    icesee_path = os.path.abspath(icesee_kwargs["icesee_path"])
+    data_path = icesee_kwargs["data_path"]
+    truth_path = os.path.join(icesee_path, data_path, "true_nurged_states.h5")
+    mesh_path = os.path.join(icesee_path, data_path, "mesh_idxy_0.h5")
+    with h5py.File(mesh_path, "r") as mesh, h5py.File(truth_path, "r") as truth:
+        nodes = mesh["fric_x"].size
+        state = truth["true_state"]
+        if state.shape[0] != nodes * 6 or state.shape[1] < 1:
+            raise ValueError(
+                f"ISSM truth shape {state.shape} does not match six fields on {nodes} vertices"
+            )
+        first = state[:, 0]
+        if not np.isfinite(first).all() or not np.any(first[4 * nodes:5 * nodes]):
+            raise ValueError("ISSM true-state solve produced invalid or empty bed data")
+
+    output_file = os.path.join(icesee_path, "bed_kriging_results.h5")
+    generate_bed_kriging(
+        icesee_path=icesee_path,
+        data_path=data_path,
+        Ne=int(icesee_kwargs["Nens"]),
+        stride_km=float(icesee_kwargs.get("bed_obs_stride", 10)),
+        track_half_width_m=float(icesee_kwargs.get("bed_obs_track_half_width_m", 2500)),
+        sill_bed=float(icesee_kwargs.get("sill_bed", 4000)),
+        range_bed=float(icesee_kwargs.get("range_bed", 50000)),
+        nugget_bed=float(icesee_kwargs.get("nugget_bed", 200)),
+        seed_base=int(icesee_kwargs.get("base_seed", 42)),
+        output_file=output_file,
+    )
+    with h5py.File(output_file, "r") as prior:
+        bed_ens = prior["bed_ens"]
+        if bed_ens.shape != (nodes, int(icesee_kwargs["Nens"])):
+            raise ValueError(f"ISSM bed prior has unexpected shape {bed_ens.shape}")
+        if not np.isfinite(bed_ens[:]).all():
+            raise ValueError("ISSM bed prior has nonfinite values")
+
+    if want_nurged:
+        nurged_kwargs = dict(
+            icesee_kwargs, generate_true_state=False, generate_nurged_state=True
+        )
+        icesee_kwargs = generate_true_wrong_state(**nurged_kwargs)
+    icesee_kwargs["generate_true_state"] = True
+    icesee_kwargs["generate_nurged_state"] = want_nurged
+    return icesee_kwargs
 
 
 def _build_static_config(icesee_kwargs: dict, *, icesee_cwd: str,
@@ -277,6 +497,12 @@ def run_issm_execution_mode_3(**icesee_kwargs):
 
     world = MPI.COMM_WORLD
     world_rank = int(world.Get_rank())
+    from ICESEE.src.utils.filter_policy import validate_filter_selection
+    from ICESEE.src.parallelization.letkf_runtime import collective_check
+    from ICESEE.src.parallelization.letkf_bindings import nodal_request
+    from types import SimpleNamespace
+    collective_check(SimpleNamespace(world=world), lambda: validate_filter_selection(icesee_kwargs))
+    is_letkf = icesee_kwargs.get("filter_type") == "LETKF"
 
     global_start_time = MPI.Wtime()
     time_forecast_step = 0.0
@@ -311,13 +537,39 @@ def run_issm_execution_mode_3(**icesee_kwargs):
 
     # --- every rank builds its own persistent server and bootstraps the
     # shared mesh setup exactly once (see module docstring). ---
+    _setup_start = MPI.Wtime()
     server, nd = _initialize_rank_server_and_mesh(
         icesee_kwargs,
         icesee_cwd=icesee_cwd,
         issm_examples_dir=issm_examples_dir,
         ensemble_slot=ensemble_slot,
     )
+    matlab_server_and_mesh_setup = MPI.Wtime() - _setup_start
     icesee_kwargs['nd'] = nd
+
+    if is_letkf:
+        from ICESEE.applications.issm_model.issm_utils._coordinates import (
+            get_issm_node_coordinates,
+        )
+
+        def resolve_coordinates():
+            coordinates = icesee_kwargs.get("letkf_node_coordinates")
+            if coordinates is None:
+                coordinates = get_issm_node_coordinates(icesee_kwargs)
+            coordinates = np.asarray(coordinates, dtype=np.float64)
+            nodes = nd // int(icesee_kwargs["total_state_param_vars"])
+            if coordinates.shape != (nodes, 2) or not np.isfinite(coordinates).all():
+                raise ValueError(
+                    "ISSM LETKF coordinates must be finite physical (x,y) "
+                    f"meters in native vertex order with shape ({nodes}, 2)"
+                )
+            return coordinates
+
+        # initialize_model writes mesh_idxy_0.h5 from md.mesh.x/y. Its
+        # setup_ensemble_data barrier has completed before any rank loads it.
+        icesee_kwargs["letkf_node_coordinates"] = collective_check(
+            SimpleNamespace(world=world), resolve_coordinates
+        )
 
     Nens = int(icesee_kwargs["Nens"])
     nt = int(icesee_kwargs["nt"])
@@ -357,7 +609,7 @@ def run_issm_execution_mode_3(**icesee_kwargs):
     observation_time = 0.0
     if world_rank == 0 and not resume:
         _t = MPI.Wtime()
-        icesee_kwargs = generate_true_wrong_state(**icesee_kwargs)
+        icesee_kwargs = _generate_references_and_bed_prior(icesee_kwargs)
         true_wrong_time = MPI.Wtime() - _t
         _t = MPI.Wtime()
         icesee_kwargs = generate_synthetic_observations(**icesee_kwargs)
@@ -370,7 +622,9 @@ def run_issm_execution_mode_3(**icesee_kwargs):
     icesee_kwargs["error_R"] = error_R
 
     adapter = ISMIP_CHOI_NATIVE_ADAPTER
+    _pool_start = MPI.Wtime()
     pool = None if managed else initialize_native_member_pool(adapter, topology, icesee_kwargs)
+    ensemble_member_initialization = 0.0 if managed else MPI.Wtime() - _pool_start
 
     obs_indices = np.asarray(
         UtilsFunctions(icesee_kwargs).JObs_indices(nd), dtype=np.int64
@@ -387,10 +641,14 @@ def run_issm_execution_mode_3(**icesee_kwargs):
     inversion_enabled = bool(icesee_kwargs.get(
         "inversion_enabled", icesee_kwargs.get("inversion_flag", False)
     ))
+    icesee_kwargs["_inversion_requested"] = inversion_enabled
     inversion_start_time = float(icesee_kwargs.get("inversion_start_time", 0.0))
     km = 0
 
     run_id = str(icesee_kwargs.get("run_id", _DEFAULT_RUN_ID))
+    if is_letkf:
+        from ICESEE.src.parallelization.letkf_runtime import letkf_identity
+        run_id += ":LETKF:" + letkf_identity(icesee_kwargs)
     history_root = os.path.join(_modelrun_datasets, "_mode3_state_history")
     initial_root = os.path.join(history_root, "initial_condition")
     steps_root = os.path.join(history_root, "steps")
@@ -408,14 +666,18 @@ def run_issm_execution_mode_3(**icesee_kwargs):
         if int(manager.policy.every) != 1:
             raise ValueError("ISSM managed continuation requires checkpoint_every=1")
         if resume:
+            _pool_start = MPI.Wtime()
             plan = manager.prepare_resume()
             from ICESEE.src.parallelization.distributed_native_cycle import _collective_native_call
             pool, restored = _collective_native_call(topology,
                 lambda:restore_native_member_pool(adapter,topology,icesee_kwargs,
                     plan.checkpoint_path,expected_run_id=run_id),phase="ISSM backend restore")
+            ensemble_member_initialization = MPI.Wtime() - _pool_start
             start_step, km = plan.start_step, plan.analyses_completed
         else:
+            _pool_start = MPI.Wtime()
             pool = initialize_native_member_pool(adapter,topology,icesee_kwargs)
+            ensemble_member_initialization = MPI.Wtime() - _pool_start
             backend = commit_backend(pool,topology,icesee_kwargs,-1)
             manager.write_initial(pool.snapshot_owned(),extra={"issm_backend":backend})
     else:
@@ -433,6 +695,7 @@ def run_issm_execution_mode_3(**icesee_kwargs):
 
     obs_index = icesee_kwargs["obs_index"]
     m_obs = icesee_kwargs["number_obs_instants"]
+    letkf_phase_times = {}
 
     completed_step = start_step
     with CycleStopController(icesee_kwargs, world, elapsed=MPI.Wtime()-global_start_time) as control:
@@ -443,10 +706,12 @@ def run_issm_execution_mode_3(**icesee_kwargs):
             apply_inversion = False
             if do_analysis:
                 y_full = np.asarray(hu_obs[:, km], dtype=np.float64).copy()
-                y_full[np.isnan(y_full)] = 0.0
-                d = y_full[obs_indices]
+                if not is_letkf:
+                    y_full[np.isnan(y_full)] = 0.0
+                active_ids = obs_indices[np.isfinite(y_full[obs_indices])] if is_letkf else obs_indices
+                d = y_full[active_ids]
                 member_errors = None
-                if error_mode == "stochastic_r":
+                if error_mode == "stochastic_r" and not is_letkf:
                     sigma = active_observation_std(icesee_kwargs, km, obs_indices)
                     obs_seed = base_seed + 1000003 * (km + 1)
                     rng = np.random.default_rng(obs_seed)
@@ -457,10 +722,10 @@ def run_issm_execution_mode_3(**icesee_kwargs):
                     }
                 batches.append(
                     NativeObservationBatch(
-                        observation_ids=obs_indices,
+                        observation_ids=active_ids,
                         values=d,
                         member_errors=member_errors,
-                        observation_variances=(sigma**2 if error_mode == "stochastic_r" else None),
+                        observation_variances=(sigma**2 if error_mode == "stochastic_r" and not is_letkf else None),
                     )
                 )
 
@@ -487,6 +752,17 @@ def run_issm_execution_mode_3(**icesee_kwargs):
                     )
 
             _t = MPI.Wtime()
+            extra_analysis = {}
+            if is_letkf:
+                requests = []
+                if do_analysis:
+                    requests = [nodal_request(
+                        pool.layout, icesee_kwargs["letkf_node_coordinates"], active_ids, d,
+                        active_observation_std(icesee_kwargs, km, active_ids),
+                        global_nodes=nd // int(icesee_kwargs["total_state_param_vars"]),
+                        owned_node_start=0, radius=icesee_kwargs["localization_radius"])]
+                extra_analysis["letkf_requests"] = requests
+                extra_analysis["analysis_row_controls"] = _apply_issm_letkf_controls
             result = run_native_global_analysis_cycle(
                 pool,
                 adapter,
@@ -497,7 +773,11 @@ def run_issm_execution_mode_3(**icesee_kwargs):
                 icesee_kwargs=icesee_kwargs,
                 error_mode=error_mode,
                 apply_inversion=apply_inversion,
+                **extra_analysis,
             )
+            if is_letkf:
+                for name, seconds in result.phase_times.items():
+                    letkf_phase_times[name] = letkf_phase_times.get(name, 0.0) + seconds
             time_forecast_step += MPI.Wtime() - _t
             if do_analysis:
                 km += 1
@@ -568,10 +848,12 @@ def run_issm_execution_mode_3(**icesee_kwargs):
         )
         analysis_file_time = MPI.Wtime() - _t
 
+    _shutdown_start = MPI.Wtime()
     try:
         server.shutdown()
     except Exception:
         pass
+    matlab_server_shutdown = MPI.Wtime() - _shutdown_start
 
     # ─────────────────────────────────────────────────────────────
     #  End Timer and Aggregate Elapsed Time Across Ranks
@@ -585,12 +867,24 @@ def run_issm_execution_mode_3(**icesee_kwargs):
         analysis_events=km,
     )
     register_topology_run_metadata(topology, Nens)
-    # Analyses are fused into the forecast step, so there is no separate
-    # analysis timer: not measured when analyses ran, no events otherwise.
+    # Detailed LETKF phases are nested inside the forecast-step wall timer.
+    # The bridge call still includes MATLAB marshalling, compiled launch/PDE,
+    # and result collection; those need an ISSM-side trace to separate.
+    phases = {"true_wrong_state": true_wrong_time,
+              "observation_generation": observation_time,
+              "forecast_step": time_forecast_step,
+              "init_file_io": init_file_time,
+              "forecast_file_io": time_forecast_file_writing,
+              "analysis_file_io": analysis_file_time,
+              "matlab_server_and_mesh_setup": matlab_server_and_mesh_setup,
+              "ensemble_member_initialization": ensemble_member_initialization,
+              "matlab_server_shutdown": matlab_server_shutdown,
+              "analysis_step": None if km else 0.0}
+    phases.update(letkf_phase_times)
     emit_performance_report(
         world,
         elapsed_s=global_elapsed_time,
-        phases={"true_wrong_state": true_wrong_time, "observation_generation": observation_time, "forecast_step": time_forecast_step, "init_file_io": init_file_time, "forecast_file_io": time_forecast_file_writing, "analysis_file_io": analysis_file_time, "analysis_step": None if km else 0.0},
+        phases=phases,
         counts={"forecast_step": completed_step-start_step, "analysis_step": km},
         output_dir=_modelrun_datasets,
     )

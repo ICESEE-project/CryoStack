@@ -414,6 +414,13 @@ if not flag_jupyter:
         'sequential_ensemble_initialization': _enkf_section.get('sequential_ensemble_initialization', False),
         'observations_available': _enkf_section.get('observations_available', False),
         'obs_data_path': _enkf_section.get('obs_data_path', icesee_kwargs.get('coupled_model_datasets_dir', 'data') + '/observations_data.h5'),
+        'observation_data_file': _enkf_section.get('observation_data_file', None),
+        'observation_expected_units': _enkf_section.get('observation_expected_units', None),
+        'observation_time_origin': _enkf_section.get('observation_time_origin', None),
+        'observation_calendar': _enkf_section.get('observation_calendar', None),
+        'observation_coordinate_system': _enkf_section.get('observation_coordinate_system', None),
+        'observation_coordinate_units': _enkf_section.get('observation_coordinate_units', None),
+        'pig_allow_shared_geometry_prior': _enkf_section.get('pig_allow_shared_geometry_prior', False),
         'create_ensemble_dataset': _enkf_section.get('create_ensemble_dataset', True),
         # Full-parallel large-data controls.  VDS exposes one logical 3-D
         # ensemble without copying the timestep shards.
@@ -537,6 +544,16 @@ if not flag_jupyter:
         'execution_mode': int(args.execution_mode) if args.execution_mode is not None else int(_enkf_section.get('execution_mode', 1)),
     })
 
+    # Validate raw filter requests including generic CLI overrides BEFORE cleanup.
+    from ICESEE.src.utils.filter_policy import validate_filter_selection
+    _filter_preflight = dict(icesee_kwargs)
+    for _key, _value in _parse_generic_cli_overrides(_cli_extra_argv).items():
+        _filter_preflight[_key] = yaml.safe_load(_value) if isinstance(_value, str) else _value
+    if str(_filter_preflight.get('filter_type', 'EnKF')).upper() == 'LETKF':
+        if 'enkf_observation_error_mode' in _enkf_section or 'enkf_observation_error_mode' in _parse_generic_cli_overrides(_cli_extra_argv):
+            raise ValueError('Remove explicit enkf_observation_error_mode for LETKF; supply physical diagonal variances')
+    validate_filter_selection(_filter_preflight)
+
     # Start a new run from a clean data_path (a resume keeps it, below):
     # stale files left behind by a previous run (e.g. a different ensemble
     # size, an old dense/compact observation layout) must never leak into a
@@ -547,9 +564,11 @@ if not flag_jupyter:
     # home directory, or the filesystem root, to guard against an
     # accidental catastrophic delete from a misconfigured data_path.
     _data_path_abs = os.path.abspath(data_path)
-    from ICESEE.src.utils.reference_data import validate_reference_paths
-    validate_reference_paths(data_path, _parse_generic_cli_overrides(_cli_extra_argv).get(
-        'reference_data_path', icesee_kwargs.get('reference_data_path')))
+    from ICESEE.src.utils.reference_data import validate_reference_paths, validate_immutable_input_file
+    # Use the already parsed override values: raw quoted YAML strings can
+    # otherwise disguise an input path until after the output is cleaned.
+    validate_reference_paths(data_path, _filter_preflight.get('reference_data_path'))
+    validate_immutable_input_file(data_path, _filter_preflight.get('observation_data_file'))
     _unsafe_data_paths = {os.path.abspath(p) for p in (os.getcwd(), os.path.expanduser('~'), '/')}
     if _data_path_abs in _unsafe_data_paths:
         raise ValueError(
@@ -616,7 +635,8 @@ if not flag_jupyter:
         icesee_kwargs['vec_inputs'] = icesee_kwargs['vec_inputs'][:icesee_kwargs['num_state_vars']]
 
     # --- Observations Parameters ---
-    if icesee_kwargs.get('observations_available', False):
+    if (_filter_preflight.get('observations_available', False)
+            and not _filter_preflight.get('observation_data_file')):
         # load observation data
         if not os.path.exists(icesee_kwargs.get('obs_data_path', 'observations_data.h5')):
             raise FileNotFoundError(f"Observation data file '{icesee_kwargs.get('obs_data_path', 'observations_data.h5')}' not found. Please ensure the file exists.")
@@ -625,7 +645,9 @@ if not flag_jupyter:
         # obs_data = extract_datasets_from_h5(icesee_kwargs.get('obs_data_path', 'observations_data.h5'))
         # icesee_kwargs.update({'obs_data': obs_data})
     else:
-        # generate observation schedule for synthetic observations
+        # Both the synthetic path and the explicitly external packed-data path
+        # use the configured schedule; the external artifact is checked against
+        # that schedule before assimilation by the application.
         obs_t, obs_idx, num_observations = UtilsFunctions(icesee_kwargs).generate_observation_schedule(**icesee_kwargs)
         icesee_kwargs['obs_index'] = obs_idx
         icesee_kwargs['number_obs_instants'] = num_observations

@@ -51,6 +51,8 @@ from mpi4py import MPI
 # style, so import them here the same way to see the same registry.
 from ICESEE.src.parallelization.distributed_mode3_registry import get_execution_mode_3
 from ICESEE.src.parallelization.distributed_native_cycle import NativeCycleResult
+from ICESEE.applications.issm_model.examples.ISMIP_Choi import _issm_enkf as issm_enkf
+from ICESEE.applications.issm_model.issm_utils.matlab2python.mat2py_utils import _MatlabServer
 
 
 def test_issm_registers_its_mode3_runner():
@@ -127,6 +129,136 @@ def test_build_static_config_is_rank_independent_and_derives_nt(tmp_path):
     assert np.allclose(kwargs2["t"], kwargs["t"])
 
 
+def test_bed_prior_follows_successful_truth_and_precedes_nurged(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    output.mkdir()
+    with h5py.File(output / "mesh_idxy_0.h5", "w") as mesh:
+        mesh["fric_x"] = [0.0, 1.0]
+    calls = []
+
+    def fake_references(**kwargs):
+        if kwargs["generate_true_state"]:
+            calls.append("truth")
+            with h5py.File(output / "true_nurged_states.h5", "w") as truth:
+                data = np.zeros((12, 2))
+                data[8:10, 0] = [-100.0, -200.0]
+                truth["true_state"] = data
+        else:
+            assert (tmp_path / "bed_kriging_results.h5").exists()
+            calls.append("nurged")
+        return kwargs
+
+    def fake_prior(**kwargs):
+        assert calls == ["truth"]
+        assert kwargs["Ne"] == 2
+        with h5py.File(kwargs["output_file"], "w") as prior:
+            prior["bed_ens"] = np.array([[-100.0, -110.0], [-200.0, -210.0]])
+        calls.append("bed_prior")
+
+    monkeypatch.setattr(runner, "generate_true_wrong_state", fake_references)
+    monkeypatch.setattr(runner, "generate_bed_kriging", fake_prior)
+    result = runner._generate_references_and_bed_prior(dict(
+        generate_bed_kriging=True,
+        generate_true_state=True,
+        generate_nurged_state=True,
+        icesee_path=str(tmp_path),
+        data_path="output",
+        Nens=2,
+    ))
+    assert calls == ["truth", "bed_prior", "nurged"]
+    assert result["generate_true_state"] is True
+    assert result["generate_nurged_state"] is True
+
+
+def test_issm_truth_columns_match_physical_time_grid(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    output.mkdir()
+    fields = ["Thickness", "Surface", "Vx", "Vy", "bed", "coefficient"]
+    indices = {name: slice(2 * i, 2 * i + 2) for i, name in enumerate(fields)}
+    with h5py.File(output / "ensemble_init_0.h5", "w") as initial:
+        for i, name in enumerate(fields):
+            initial[name] = np.array([[10 * i + 1, 10 * i + 2]])
+
+    def fake_solve(**kwargs):
+        assert kwargs["fname"] == "true_state.mat"
+        with h5py.File(output / "ensemble_true_state_0.h5", "w") as forecast:
+            for i, name in enumerate(fields):
+                for step in (1, 2):
+                    forecast[f"{name}_{step}"] = np.array(
+                        [[10 * i + 1 + step, 10 * i + 2 + step]]
+                    )
+
+    monkeypatch.setattr(issm_enkf, "ISSM_model", fake_solve)
+    monkeypatch.setattr(issm_enkf, "icesee_get_index",
+                        lambda **kwargs: (fields, indices, 2))
+    state = np.zeros((12, 3))
+    previous_cwd = os.getcwd()
+    try:
+        issm_enkf.generate_true_state(
+            statevec_true=state, nt=2, ens_id=0, vec_inputs=fields,
+            icesee_path=str(tmp_path), issm_examples_dir=str(tmp_path),
+            data_path="output", initial_state_only=False, server=None,
+        )
+    finally:
+        os.chdir(previous_cwd)
+    for i, name in enumerate(fields):
+        assert np.array_equal(state[indices[name], 0], [10 * i + 1, 10 * i + 2])
+        assert np.array_equal(state[indices[name], 1], [10 * i + 2, 10 * i + 3])
+        assert np.array_equal(state[indices[name], 2], [10 * i + 3, 10 * i + 4])
+
+
+def test_issm_letkf_controls_bound_increments_and_rebuild_geometry():
+    fields = ["Thickness", "Surface", "Vx", "Vy", "bed", "coefficient"]
+    forecast = np.array([
+        [500, 505], [500, 505],       # Thickness
+        [400, 405], [53.5, 54.0],   # Surface
+        [1000, 1100], [800, 900],   # Vx
+        [0, 0], [0, 0],             # Vy
+        [-100, -100], [-600, -600], # bed
+        [2500, 2550], [2500, 2550],# coefficient
+    ], dtype=float)
+    analysis = forecast.copy()
+    analysis[0] -= 1000
+    analysis[4] += 10000
+    analysis[8] += 100
+    analysis[10] -= 10000
+    options = dict(
+        nd=12, Nens=2, vec_inputs=fields, num_state_vars=4,
+        analysis_relaxation_factor=0.7,
+        analysis_relaxation_factors={"bed": 1.0},
+        analysis_increment_limits={
+            "Thickness": 300, "Surface": 300, "Vx": 2500,
+            "Vy": 2500, "bed": 20, "coefficient": 300,
+        },
+        min_friction=1900, max_friction=4200,
+        rho_ice=917, rho_water=1028, max_analysis_speed=5000,
+    )
+    controlled = runner._apply_issm_letkf_controls(
+        analysis_vec=analysis, forecast_vec=forecast,
+        global_rows=np.arange(12), icesee_kwargs=options,
+    )
+    assert np.all(controlled[0:2] >= 1.0)
+    assert np.all((controlled[10:12] >= 1900) & (controlled[10:12] <= 4200))
+    assert np.all(np.hypot(controlled[4:6], controlled[6:8]) <= 5000 + 1e-10)
+    h, surface, bed = controlled[0:2], controlled[2:4], controlled[8:10]
+    ratio = 917 / 1028
+    np.testing.assert_allclose(
+        surface, np.where(h + bed / ratio >= 0, h + bed, (1 - ratio) * h)
+    )
+    assert np.max(np.abs(controlled[8:10] - forecast[8:10])) <= 20
+    assert np.max(np.abs(controlled[10:12] - forecast[10:12])) <= 300
+
+
+def test_matlab_command_fails_promptly_after_server_exit(tmp_path):
+    server = object.__new__(_MatlabServer)
+    server.cmdfile = str(tmp_path / "command.txt")
+    server.statusfile = str(tmp_path / "status.txt")
+    server.process = types.SimpleNamespace(poll=lambda: 1)
+    server.comm = None
+    server.verbose = False
+    assert server.send_command("exit", timeout=0.1) is False
+
+
 class _FakePool:
     member_ids = [0, 1]
 
@@ -173,10 +305,12 @@ def test_run_issm_execution_mode_3_orchestration(tmp_path, monkeypatch):
         return ("fake-server", 4)
 
     def fake_generate_true_wrong_state(**kwargs):
+        assert kwargs["model_module"] == "issm-model-module"
         calls["true_wrong"] += 1
         return kwargs
 
     def fake_generate_synthetic_observations(**kwargs):
+        assert kwargs["all_observed"] == ["Surface", "Vx", "Vy"]
         calls["synth_obs"] += 1
         nd = kwargs["nd"]
         with h5py.File(kwargs["synthetic_obs_file"], "w") as f:
@@ -223,6 +357,8 @@ def test_run_issm_execution_mode_3_orchestration(tmp_path, monkeypatch):
         tmp_path,
         inversion_flag=True,
         inversion_start_time=5.0,
+        observed_vars=["Surface", "Vx", "Vy"],
+        model_module="issm-model-module",
     )
 
     result = runner.run_issm_execution_mode_3(**icesee_kwargs)

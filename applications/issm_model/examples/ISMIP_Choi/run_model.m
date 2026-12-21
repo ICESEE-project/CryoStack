@@ -32,6 +32,8 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
     abs_vel_weight = double(icesee_kwargs.abs_vel_weight);
     rel_vel_weight = double(icesee_kwargs.rel_vel_weight);
     tikhonov_regularization_weight = double(icesee_kwargs.tikhonov_regularization_weight);
+    prepare_native_only = isfield(icesee_kwargs, 'prepare_native_only') && ...
+                          logical(icesee_kwargs.prepare_native_only);
 
 
     % Get the current working directory
@@ -73,7 +75,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
 
         % Diagnose the velocity implied by this geometry without advancing
         % thickness, bed, grounding line, or time.
-        md.cluster = generic('name', oshostname(), 'np', nprocs);
+        md.cluster = icesee_generic_cluster(nprocs, icesee_path);
         md.settings.waitonlock = 1;
         md.verbose = verbose('convergence', false, 'solution', false);
         md = solve(md, 'Stressbalance', 'runtimename', false);
@@ -120,7 +122,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
         md.settings.solver_residue_threshold=5e-2;
 
         % Cluster setup
-        md.cluster = generic('name', oshostname(), 'np', nprocs);
+        md.cluster = icesee_generic_cluster(nprocs, icesee_path);
         md.settings.waitonlock = Inf;
         md.settings.waitonlock=1;
         md.miscellaneous.name = sprintf('color_%d', ens_id);
@@ -266,7 +268,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
        md.settings.solver_residue_threshold=5e-2;
 
         % Cluster setup
-        md.cluster = generic('name', oshostname(), 'np', nprocs);
+        md.cluster = icesee_generic_cluster(nprocs, icesee_path);
         md.settings.waitonlock = Inf;
         md.settings.waitonlock=1;
         md.miscellaneous.name = sprintf('color_%d', ens_id);
@@ -475,7 +477,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
             md.settings.solver_residue_threshold=5e-2;
 
             % Cluster setup
-            md.cluster = generic('name', oshostname(), 'np', nprocs);
+            md.cluster = icesee_generic_cluster(nprocs, icesee_path);
             md.settings.waitonlock = Inf;
             md.settings.waitonlock=1;
             md.miscellaneous.name = sprintf('color_%d', ens_id);
@@ -645,11 +647,13 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
                       max(input_speed));
             end
 
-            % --time stepping
+            % The first forecast uses the same physical time contract as
+            % later cycles.  The historical 0.2-year values masked a
+            % mismatched first step when the configured dt was different.
             md.timestepping = timestepping();
-            md.timestepping.time_step = 0.2;
-            md.timestepping.start_time = 0;
-            md.timestepping.final_time = 0.2;
+            md.timestepping.time_step = dt;
+            md.timestepping.start_time = tinitial;
+            md.timestepping.final_time = tfinal;
             md.settings.output_frequency = output_frequency; %make sure this is set to 1 for
             
             % Ensure minimum ice thickness
@@ -693,7 +697,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
             md.verbose.solution = true;
 
             % Cluster setup
-            md.cluster = generic('name', oshostname(), 'np', nprocs);
+            md.cluster = icesee_generic_cluster(nprocs, icesee_path);
             md.settings.waitonlock = Inf;
             md.settings.waitonlock=1;
             md.miscellaneous.name = sprintf('color_%d', ens_id);
@@ -707,6 +711,15 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
             accepted_surface = md.geometry.surface;
             accepted_vx = md.initialization.vx;
             accepted_vy = md.initialization.vy;
+
+            % F1 uses the bridge's exact forecast assembly and ISSM's batch
+            % marshalling path, without launching the compiled solver here.
+            if prepare_native_only
+                md = solve(md, 'Transient', 'runtimename', false, 'batch', 'yes');
+                fprintf('[ICESEE] Prepared native member %d at t=%.6g yr\n', ...
+                        ens_id, tinitial);
+                return;
+            end
 
             % % Solve transient
             if recovery_active
@@ -890,7 +903,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
             md.stressbalance.abstol = NaN;
 
             % Cluster setup
-            md.cluster = generic('name', oshostname(), 'np', nprocs);
+            md.cluster = icesee_generic_cluster(nprocs, icesee_path);
             md.settings.waitonlock = Inf;
             md.settings.waitonlock=1;
             md.miscellaneous.name = sprintf('color_%d', ens_id);
@@ -906,6 +919,13 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
             accepted_surface = md.geometry.surface;
             accepted_vx = md.initialization.vx;
             accepted_vy = md.initialization.vy;
+
+            if prepare_native_only
+                md = solve(md, 'Transient', 'runtimename', false, 'batch', 'yes');
+                fprintf('[ICESEE] Prepared native member %d at t=%.6g yr\n', ...
+                        ens_id, tinitial);
+                return;
+            end
 
             % Solve transient
             if recovery_active
@@ -1125,7 +1145,7 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
         md.stressbalance.abstol=NaN;
 
         md.toolkits=toolkits;
-        md.cluster=generic('name',oshostname,'np',nprocs);
+        md.cluster = icesee_generic_cluster(nprocs, icesee_path);
         md.miscellaneous.name = sprintf('inverse_%d', ens_id);
         md=solve(md,'Stressbalance','runtimename',false);
 
@@ -1159,6 +1179,18 @@ function run_model(data_fname, ens_id, rank, nprocs, k, dt, tinitial, tfinal, va
         
         writeToHDF5(filename, data);
     end
+end
+
+function cluster = icesee_generic_cluster(nprocs, icesee_path)
+% Keep compiled input, output, logs and queue files in this run's directory.
+% ISSM generic defaults to ISSM_DIR/execution, which is shared by unrelated
+% runs and outside the job-private baseline measurement.
+    executionpath = fullfile(icesee_path, 'native_execution');
+    if ~exist(executionpath, 'dir')
+        mkdir(executionpath);
+    end
+    cluster = generic('name', oshostname(), 'np', nprocs, ...
+                      'executionpath', executionpath);
 end
 
 function [vx_obs, vy_obs, storage] = read_inversion_velocity_observations(filename, km, vel_idx, nsize)

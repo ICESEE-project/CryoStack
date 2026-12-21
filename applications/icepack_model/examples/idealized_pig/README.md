@@ -1318,6 +1318,17 @@ and no checkpoint is committed. The chosen factor is logged as
 `analysis_increment_control`. This policy changes the scientific experiment
 identity, is disabled by default, and requires independent accuracy validation.
 
+An experimental `bounded_adaptive` policy can switch from a global factor to
+one factor per co-located node when the global factor is too small. It requires
+the idealized-PIG layout, an explicit adapter collocation attestation, a trigger,
+a minimum local factor and a maximum fraction of limited nodes. It retains the
+same thickness projection bound and refuses interventions outside those limits.
+This is a localized damping heuristic, not a mass-conserving constrained Kalman
+filter or a physical time-step retry. It is opt-in and requires application-
+specific numerical and scientific validation. See the [adaptive recovery
+record](../../../../docs/paper/adaptive-analysis-recovery.md) for configuration,
+references and the outstanding real-model tests.
+
 Forcing-only process uncertainty can use the existing `physical_ar1` noise
 policy with `process_noise_vars: [basal_melt_field]`, explicit stationary start,
 correlation time and amplitude. In that policy `sig_Q` is the stationary noise
@@ -1337,6 +1348,15 @@ rows; no full ensemble history is loaded. These are uniform owned-row summaries,
 not area-weighted ice-sheet metrics. The balanced stage precedes any optional
 inversion. Pair a report with its committed checkpoint; a report alone does not
 prove the cycle was committed.
+
+An experimental mode-3 `observation_data_file` path can instead assimilate an
+explicit, node-aligned observation artifact without requiring a truth file.
+Metadata, physical units, model-time origin/calendar, canonical mesh ordering,
+active errors and rank agreement are validated; truth-based RMSE is unavailable.
+Current PIG cold starts share initial geometry between members and require an
+explicit acknowledgement, so this is not yet a general uncertain-prior or
+off-grid satellite-observation solution. The [observation-only record](../../../../docs/paper/observation-only-readiness.md)
+documents the input contract and remaining validation.
 
 Use `pace/prepare_diagnostic_config.py --spread-relaxation 0.5
 --spread-fields h basal_melt_field --stage-diagnostics` with the other required

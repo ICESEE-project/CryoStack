@@ -196,8 +196,10 @@ class _MatlabServer:
                 or "SINGULARITY_NAME" in os.environ
             )
 
-            if in_container:
-                # In container mode, preserve existing MPI/OpenMPI runtime
+            if in_container or os.environ.get("ICESEE_PRESERVE_ISSM_MPI_PATHS") == "1":
+                # ISSM's compiled MATLAB modules may depend on the MPI runtime
+                # from the active Spack environment.  The legacy path removal
+                # below strips that runtime and makes MEX loading fail.
                 os.environ['PATH'] = f"{original_path}:{new_path}" if original_path else new_path
                 os.environ['LD_LIBRARY_PATH'] = (
                     f"{original_ld_library_path}:{new_ld_library_path}"
@@ -420,6 +422,10 @@ class _MatlabServer:
         last_loop_start = start_time  # Track start of the current loop iteration
 
         while os.path.exists(self.cmdfile):
+            if self.process is not None and self.process.poll() is not None:
+                if self.comm is None or self.comm.Get_rank() == 0:
+                    print("[ICESEE::Launcher] MATLAB server exited before processing the command.")
+                return False
             elapsed_time = time.time() - start_time
             if elapsed_time > timeout:
                 if self.comm is None or self.comm.Get_rank() == 0:
@@ -494,8 +500,13 @@ class _MatlabServer:
             print("[ICESEE::Launcher] Attempting to shut down MATLAB server...")
 
         self.running = False  # Stop output threads
+        if self.process is None:
+            return
+        if self.process.poll() is not None:
+            self.process.communicate(timeout=1)
+            return
 
-        if self.send_command("exit"):
+        if self.send_command("exit", timeout=15):
             try:
                 # Wait for process to terminate and collect remaining output
                 stdout, stderr = self.process.communicate(timeout=5)

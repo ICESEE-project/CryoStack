@@ -97,10 +97,14 @@ class NativeCheckpointRequest:
 
 @dataclass(frozen=True)
 class NativeCycleResult:
-    """Bounded local products returned by one native forecast-analysis cycle."""
+    """Local products from one native forecast-analysis cycle.
 
-    local_forecast: LocalMemberEnsemble
-    local_analysis: LocalMemberEnsemble
+    The opt-in store-only cycle may omit snapshots; its committed state then
+    remains in the pool's row-access member store.
+    """
+
+    local_forecast: LocalMemberEnsemble | None
+    local_analysis: LocalMemberEnsemble | None
     transform: np.ndarray
     observation_rows: int
     checkpoint: DistributedCheckpoint | None = None
@@ -292,6 +296,7 @@ def run_native_global_analysis_cycle(
     checkpoint_request: NativeCheckpointRequest | None = None,
     apply_inversion: bool = False,
     analysis_row_controls=None,
+    letkf_requests=None,
     observation_row_analysis=None,
     analysis_diagnostics=None,
     analysis_ensemble_controls=None,
@@ -304,6 +309,24 @@ def run_native_global_analysis_cycle(
     spatially reduces observation products, avoiding duplicate observations;
     the resulting small transform is broadcast across ensemble slots.
     """
+
+    if str(icesee_kwargs.get("filter_type", "EnKF")).upper() == "LETKF":
+        from .letkf_cycle import run_native_letkf_analysis_cycle
+        if letkf_requests is None:
+            raise ValueError("LETKF requires explicit physical observation/target metadata; no EnKF fallback")
+        def check_letkf_callbacks():
+            if observation_row_analysis is not None:
+                raise NotImplementedError(
+                    "LETKF does not yet support observation-row analysis"
+                )
+        _collective_native_call(topology, check_letkf_callbacks, "LETKF capability check")
+        return run_native_letkf_analysis_cycle(
+            pool, adapter, timestep, letkf_requests, topology=topology,
+            icesee_kwargs=icesee_kwargs, checkpoint_request=checkpoint_request,
+            apply_inversion=apply_inversion, analysis_row_controls=analysis_row_controls,
+            analysis_diagnostics=analysis_diagnostics,
+            analysis_ensemble_controls=analysis_ensemble_controls,
+            state_row_chunk_size=state_row_chunk_size)
 
     timestep = int(timestep)
     if timestep < 0:
